@@ -222,6 +222,10 @@ func fulfillServerInputRequest(ctx context.Context, ss *ServerSession, ir InputR
 func createMessageParamsToWithTools(p *CreateMessageParams) *CreateMessageWithToolsParams {
 	var msgs []*SamplingMessageV2
 	for _, m := range p.Messages {
+		if m == nil {
+			msgs = append(msgs, nil)
+			continue
+		}
 		msgs = append(msgs, &SamplingMessageV2{Content: []Content{m.Content}, Role: m.Role})
 	}
 	return &CreateMessageWithToolsParams{
