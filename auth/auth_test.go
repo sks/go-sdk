@@ -94,6 +94,15 @@ func TestVerify(t *testing.T) {
 			"insufficient scope", 403, "insufficient_scope",
 		},
 		{
+			"missing scope from ScopesForRequest",
+			&RequireBearerTokenOptions{
+				Scopes:           []string{"read"},
+				ScopesForRequest: func(*http.Request) []string { return []string{"admin-write"} },
+			},
+			"Bearer valid",
+			"insufficient scope", 403, "insufficient_scope",
+		},
+		{
 			"expired and missing scope", &RequireBearerTokenOptions{Scopes: []string{"s1"}}, "Bearer expired",
 			"token expired", 401, "invalid_token",
 		},
@@ -301,6 +310,31 @@ func TestRequireBearerToken(t *testing.T) {
 			wantStatus: http.StatusForbidden,
 		},
 		{
+			name: "insufficient scope via ScopesForRequest overrides static Scopes",
+			opts: &RequireBearerTokenOptions{
+				ResourceMetadataURL: "https://example.com/resource-metadata",
+				Scopes:              []string{"read"},
+				ScopesForRequest: func(r *http.Request) []string {
+					return []string{"read", "admin-write"}
+				},
+			},
+			authHeader: "Bearer valid", // Has "read", needs "read admin-write" -> 403
+			wantHeader: "Bearer error=\"insufficient_scope\", resource_metadata=\"https://example.com/resource-metadata\", scope=\"read admin-write\"",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name: "success via ScopesForRequest overriding stricter static Scopes",
+			opts: &RequireBearerTokenOptions{
+				Scopes: []string{"admin-write"},
+				ScopesForRequest: func(r *http.Request) []string {
+					return []string{"read"}
+				},
+			},
+			authHeader: "Bearer valid",
+			wantHeader: "",
+			wantStatus: http.StatusOK,
+		},
+		{
 			name:       "forbidden from verifier",
 			opts:       nil,
 			authHeader: "Bearer forbidden",
@@ -359,6 +393,39 @@ func TestRequireBearerToken(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("ScopesForRequest called at most once and skipped on 500", func(t *testing.T) {
+		for _, tc := range []struct {
+			authHeader string
+			wantStatus int
+			wantCalls  int
+		}{
+			{"Bearer valid", http.StatusForbidden, 1},
+			{"Bearer invalid", http.StatusUnauthorized, 1},
+			{"Bearer unknown", http.StatusInternalServerError, 0},
+		} {
+			calls := 0
+			opts := &RequireBearerTokenOptions{
+				ScopesForRequest: func(*http.Request) []string {
+					calls++
+					return []string{"admin"}
+				},
+			}
+			handler := RequireBearerToken(verifier, opts)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}))
+			req := httptest.NewRequest("GET", "/", nil)
+			req.Header.Set("Authorization", tc.authHeader)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Errorf("%s: status = %d, want %d", tc.authHeader, rec.Code, tc.wantStatus)
+			}
+			if calls != tc.wantCalls {
+				t.Errorf("%s: ScopesForRequest called %d times, want %d", tc.authHeader, calls, tc.wantCalls)
+			}
+		}
+	})
 }
 
 // TestRequireBearerToken_ClockSkew verifies that the ClockSkew option

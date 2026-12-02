@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
@@ -59,6 +60,11 @@ type RequireBearerTokenOptions struct {
 	ResourceMetadataURL string
 	// The required scopes.
 	Scopes []string
+	// ScopesForRequest returns the scopes required for a specific HTTP request.
+	// When non-nil, its return value is used instead of [RequireBearerTokenOptions.Scopes]
+	// both for the scope containment check and for the scope parameter advertised
+	// in WWW-Authenticate challenges (SEP-2350).
+	ScopesForRequest func(*http.Request) []string
 	// AllowMissingExpiration opts the middleware out of the
 	// `tokenInfo.Expiration.IsZero()` reject. Default false preserves the
 	// existing strict behaviour (every TokenInfo must carry an Expiration).
@@ -112,7 +118,31 @@ func RequireBearerToken(verifier TokenVerifier, opts *RequireBearerTokenOptions)
 
 	return func(handler http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			tokenInfo, errmsg, code, challengeErr := verify(r, verifier, opts)
+			reqOpts := opts
+			var (
+				scopesOnce sync.Once
+				reqScopes  []string
+			)
+			resolveScopes := func() []string {
+				if opts == nil {
+					return nil
+				}
+				if opts.ScopesForRequest == nil {
+					return opts.Scopes
+				}
+				scopesOnce.Do(func() {
+					reqScopes = opts.ScopesForRequest(r)
+				})
+				return reqScopes
+			}
+			if opts != nil && opts.ScopesForRequest != nil {
+				o := *opts
+				o.ScopesForRequest = func(*http.Request) []string {
+					return resolveScopes()
+				}
+				reqOpts = &o
+			}
+			tokenInfo, errmsg, code, challengeErr := verify(r, verifier, reqOpts)
 			if code != 0 {
 				if code == http.StatusUnauthorized || code == http.StatusForbidden {
 					var params []string
@@ -123,8 +153,8 @@ func RequireBearerToken(verifier TokenVerifier, opts *RequireBearerTokenOptions)
 						if opts.ResourceMetadataURL != "" {
 							params = append(params, fmt.Sprintf("resource_metadata=%q", opts.ResourceMetadataURL))
 						}
-						if len(opts.Scopes) > 0 {
-							params = append(params, fmt.Sprintf("scope=%q", strings.Join(opts.Scopes, " ")))
+						if scopes := resolveScopes(); len(scopes) > 0 {
+							params = append(params, fmt.Sprintf("scope=%q", strings.Join(scopes, " ")))
 						}
 					}
 					if len(params) > 0 {
@@ -191,9 +221,14 @@ func verify(req *http.Request, verifier TokenVerifier, opts *RequireBearerTokenO
 		return nil, "token expired", http.StatusUnauthorized, "invalid_token"
 	}
 
+	requiredScopes := opts.Scopes
+	if opts.ScopesForRequest != nil {
+		requiredScopes = opts.ScopesForRequest(req)
+	}
+
 	// Check scopes. All must be present.
 	// Note: quadratic, but N is small.
-	for _, s := range opts.Scopes {
+	for _, s := range requiredScopes {
 		if !slices.Contains(tokenInfo.Scopes, s) {
 			return nil, "insufficient scope", http.StatusForbidden, "insufficient_scope"
 		}
